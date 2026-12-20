@@ -30,6 +30,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -51,7 +52,15 @@ _PRESET_SPEEDS: tuple[float, ...] = (
 )
 _DEFAULT_SPEED: float = 1.00
 
+# "bestaudio" alone makes yt-dlp fail on sources that expose no audio-only
+# stream; the "/best" fallback lets mpv still play them.
+_YTDL_FORMAT = "bestaudio/best"
+
 _RULE_WIDTH = 37
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_UNSAFE_URL_CHARS = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+_INT_RE = re.compile(r"[+-]?[0-9]+")   # ASCII only: int() also takes "1_0" and "١"
 
 
 # ── Output encoding & ANSI colour support ─────────────────────────────────────
@@ -200,6 +209,19 @@ def goodbye() -> NoReturn:
     sys.exit(0)
 
 
+def format_speed(speed: float) -> str:
+    """
+    Human-readable speed that always matches what mpv receives.
+
+    Presets show as "1.25x"; custom values with more than two decimals keep
+    their precision ("1.234x") instead of being silently rounded for display.
+    """
+    text = f"{speed:.2f}"
+    if float(text) != float(f"{speed:g}"):
+        text = f"{speed:g}"
+    return f"{text}x"
+
+
 # ── Input helpers ─────────────────────────────────────────────────────────────
 
 def _read_line(prompt: str) -> str:
@@ -208,6 +230,9 @@ def _read_line(prompt: str) -> str:
         return input(styled(Ansi.BOLD, Ansi.YELLOW, text=prompt)).strip()
     except (EOFError, KeyboardInterrupt):
         goodbye()
+    except UnicodeDecodeError:
+        # Undecodable bytes from the terminal: treat as invalid input, not a crash.
+        return "\ufffd"
 
 
 def prompt_int(prompt: str, lo: int, hi: int, default: int | None = None) -> int:
@@ -222,29 +247,29 @@ def prompt_int(prompt: str, lo: int, hi: int, default: int | None = None) -> int
         raw = _read_line(prompt)
         if not raw and default is not None:
             return default
-        try:
-            value = int(raw)
-        except ValueError:
+        if not _INT_RE.fullmatch(raw):
             shown = f"'{raw}'" if raw else "Empty input"
             print_hint(f"{shown} is not a valid number. Enter {lo}–{hi}{enter_hint}.")
             continue
+        value = int(raw)
         if lo <= value <= hi:
             return value
         print_hint(f"Enter a number between {lo} and {hi}{enter_hint}.")
 
 
-def prompt_speed(prompt: str) -> float:
+def prompt_speed(prompt: str) -> float | None:
     """
     Prompt for a custom playback speed within mpv's supported range.
 
     Accepts '.' or ',' as the decimal separator and rejects NaN / infinity
     (which float() happily parses and every range comparison lets through).
+    Pressing Enter on its own returns None so the caller can go back to the
+    speed menu instead of trapping the user in this prompt.
     """
     while True:
         raw = _read_line(prompt)
         if not raw:
-            print_hint("Please enter a value, e.g. 1.3  (Ctrl+C to quit).")
-            continue
+            return None
         try:
             value = float(raw.replace(",", "."))
         except ValueError:
@@ -279,20 +304,34 @@ def resolve_config_path(cli_path: str | None) -> Path:
 
 
 def _is_valid_url(url: str) -> bool:
-    """True if *url* is an absolute http(s) URL with a host."""
+    """True if *url* is an absolute http(s) URL with a real host and no whitespace/control chars."""
+    url = url.strip()
+    if _UNSAFE_URL_CHARS.search(url):
+        return False
     try:
-        parsed = urlparse(url.strip())
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.hostname)
     except ValueError:
         return False
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
-def load_playlists(path: Path) -> dict[str, str]:
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """json object_pairs_hook: a repeated key would otherwise silently drop an entry."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfigError(f"Duplicate playlist name in config: {key!r}")
+        result[key] = value
+    return result
+
+
+def load_playlists(path: Path) -> list[tuple[str, str]]:
     """
     Load and validate the JSON playlist config.
 
     Expected format: a flat JSON object mapping playlist names to URLs.
-    Raises ConfigError with a descriptive message on any problem.
+    Returns (name, url) pairs in file order.  Raises ConfigError with a
+    descriptive message on any problem.
     """
     try:
         # utf-8-sig transparently strips the BOM that Windows Notepad adds.
@@ -314,9 +353,11 @@ def load_playlists(path: Path) -> dict[str, str]:
         raise ConfigError(f"Config file is empty: {path}")
 
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"JSON parse error in {path}:\n  {exc}") from None
+    except RecursionError:
+        raise ConfigError(f"Config is nested too deeply: {path}") from None
 
     if not isinstance(data, dict):
         raise ConfigError(
@@ -326,20 +367,38 @@ def load_playlists(path: Path) -> dict[str, str]:
         raise ConfigError(f"No playlists found in {path}.")
 
     problems: list[str] = []
-    for name, url in data.items():
-        if not name.strip():
-            problems.append(f"{name!r}: playlist name is blank")
+    playlists: list[tuple[str, str]] = []
+    for raw_name, url in data.items():
+        # Control characters in a name could inject terminal escape sequences.
+        name = _CONTROL_CHARS.sub(" ", raw_name).strip()
+        if not name:
+            problems.append(f"{raw_name!r}: playlist name is blank")
         elif not isinstance(url, str) or not url.strip():
-            problems.append(f"{name!r}: URL must be a non-empty string")
+            problems.append(f"{raw_name!r}: URL must be a non-empty string")
         elif not _is_valid_url(url):
-            problems.append(f"{name!r}: not a valid http(s) URL")
+            problems.append(f"{raw_name!r}: not a valid http(s) URL")
+        else:
+            playlists.append((name, url.strip()))
     if problems:
         raise ConfigError("Invalid playlist entries:\n  " + "\n  ".join(problems))
 
-    return {name: url.strip() for name, url in data.items()}
+    return playlists
 
 
 # ── mpv launcher ──────────────────────────────────────────────────────────────
+
+def find_mpv() -> str:
+    """Return the path to mpv, or exit with install instructions (checked *before* the menus)."""
+    mpv_path = shutil.which("mpv")
+    if mpv_path is None:
+        die(
+            "mpv not found on PATH. Install it with your package manager:\n"
+            "  • Linux:   sudo apt install mpv\n"
+            "  • macOS:   brew install mpv\n"
+            "  • Windows: https://mpv.io/installation/"
+        )
+    return mpv_path
+
 
 def _find_ytdl(mpv_path: str) -> bool:
     """Look for yt-dlp / youtube-dl on PATH or beside the mpv binary."""
@@ -355,17 +414,19 @@ def build_mpv_args(url: str, speed: float, *, shuffle: bool, no_video: bool) -> 
     """Return the mpv argument list (without the executable name)."""
     args = [
         f"--speed={speed:g}",
-        "--ytdl-format=bestaudio",
+        f"--ytdl-format={_YTDL_FORMAT}",
     ]
     if shuffle:
         args.append("--shuffle")
     if no_video:
         args.append("--no-video")
-    args.append(url)
+    # "--" ends option parsing, so a URL can never be mistaken for a flag.
+    args += ["--", url]
     return args
 
 
 def launch_mpv(
+    mpv_path: str,
     url: str,
     speed: float,
     label: str,
@@ -381,22 +442,7 @@ def launch_mpv(
     exits, leaving the console detached from the child), so mpv is run with
     subprocess instead and its exit code is propagated.
     """
-    mpv_path = shutil.which("mpv")
-    if mpv_path is None:
-        die(
-            "mpv not found on PATH. Install it with your package manager:\n"
-            "  • Linux:   sudo apt install mpv\n"
-            "  • macOS:   brew install mpv\n"
-            "  • Windows: https://mpv.io/installation/"
-        )
-
-    if not _find_ytdl(mpv_path):
-        print_warning(
-            "yt-dlp was not found on PATH or next to mpv; "
-            "YouTube playback may fail. See https://github.com/yt-dlp/yt-dlp"
-        )
-
-    command = ["mpv", *build_mpv_args(url, speed, shuffle=shuffle, no_video=no_video)]
+    command = [mpv_path, *build_mpv_args(url, speed, shuffle=shuffle, no_video=no_video)]
     on_windows = sys.platform == "win32"
 
     print(styled(Ansi.GREEN, Ansi.BOLD, text=f"\nLaunching '{label}'…"))
@@ -410,25 +456,24 @@ def launch_mpv(
     try:
         if on_windows:
             try:
-                returncode = subprocess.run([mpv_path, *command[1:]], check=False).returncode
+                returncode = subprocess.run(command, check=False).returncode
             except KeyboardInterrupt:
                 returncode = 130
-            sys.exit(returncode)
-        os.execv(mpv_path, command)
+        else:
+            os.execv(mpv_path, command)
     except PermissionError:
         die("Permission denied when trying to run mpv. Check file permissions.")
     except OSError as exc:
         die(f"Failed to launch mpv: {exc}")
+    sys.exit(returncode)
 
 
 # ── Interactive menus ─────────────────────────────────────────────────────────
 
-def select_playlist(playlists: dict[str, str]) -> tuple[str, str]:
+def select_playlist(playlists: list[tuple[str, str]]) -> tuple[str, str]:
     """Display the playlist menu and return (name, url) for the selection."""
-    names = list(playlists)
-
     print_section("Your Playlists")
-    for i, name in enumerate(names, start=1):
+    for i, (name, _url) in enumerate(playlists, start=1):
         idx_label = styled(Ansi.BOLD, Ansi.CYAN, text=f"[{i}]")
         name_text = styled(Ansi.WHITE, text=name)
         print(f"  {idx_label}  {name_text}")
@@ -436,12 +481,11 @@ def select_playlist(playlists: dict[str, str]) -> tuple[str, str]:
     exit_label = styled(Ansi.BOLD, Ansi.RED, text="[0]")
     print(f"  {exit_label}  Exit\n")
 
-    choice = prompt_int("  Select a playlist: ", lo=0, hi=len(names))
+    choice = prompt_int("  Select a playlist: ", lo=0, hi=len(playlists))
     if choice == 0:
         goodbye()
 
-    selected = names[choice - 1]
-    return selected, playlists[selected]
+    return playlists[choice - 1]
 
 
 def select_speed() -> float:
@@ -454,31 +498,35 @@ def select_speed() -> float:
     except ValueError:
         default_idx = 1
 
-    print()
-    print_section("Playback Speed")
-    for i, speed in enumerate(_PRESET_SPEEDS, start=1):
-        idx_label = styled(Ansi.BOLD, Ansi.CYAN, text=f"[{i}]")
-        spd_text  = styled(Ansi.WHITE, text=f"{speed:.2f}x")
-        default_marker = (
-            styled(Ansi.BOLD, Ansi.GREEN, text=" ◀ default (Enter)")
-            if speed == _DEFAULT_SPEED else ""
+    while True:
+        print()
+        print_section("Playback Speed")
+        for i, speed in enumerate(_PRESET_SPEEDS, start=1):
+            idx_label = styled(Ansi.BOLD, Ansi.CYAN, text=f"[{i}]")
+            spd_text  = styled(Ansi.WHITE, text=format_speed(speed))
+            default_marker = (
+                styled(Ansi.BOLD, Ansi.GREEN, text=" ◀ default (Enter)")
+                if speed == _DEFAULT_SPEED else ""
+            )
+            print(f"  {idx_label}  {spd_text}{default_marker}")
+
+        custom_label = styled(Ansi.BOLD, Ansi.YELLOW, text=f"[{custom_idx}]")
+        print(f"  {custom_label}  Custom speed\n")
+
+        choice = prompt_int(
+            f"  Select a speed (Enter = {format_speed(_DEFAULT_SPEED)}): ",
+            lo=1,
+            hi=custom_idx,
+            default=default_idx,
         )
-        print(f"  {idx_label}  {spd_text}{default_marker}")
 
-    custom_label = styled(Ansi.BOLD, Ansi.YELLOW, text=f"[{custom_idx}]")
-    print(f"  {custom_label}  Custom speed\n")
+        if choice != custom_idx:
+            return _PRESET_SPEEDS[choice - 1]
 
-    choice = prompt_int(
-        f"  Select a speed (Enter = {_DEFAULT_SPEED:.2f}x): ",
-        lo=1,
-        hi=custom_idx,
-        default=default_idx,
-    )
-
-    if choice == custom_idx:
-        return prompt_speed("  Enter custom speed (e.g. 1.3): ")
-
-    return _PRESET_SPEEDS[choice - 1]
+        custom = prompt_speed("  Enter custom speed (e.g. 1.3, Enter to go back): ")
+        if custom is not None:
+            return custom
+        # Blank input: loop back to the speed menu.
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -500,7 +548,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> NoReturn:
     _init_terminal()
     args = parse_args(argv)
 
@@ -509,15 +557,25 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         die(str(exc))
 
+    # Fail fast: don't make the user click through menus before telling them mpv is missing.
+    mpv_path = find_mpv()
+
     clear_screen()
     print_header()
+
+    if not _find_ytdl(mpv_path):
+        print_warning(
+            "yt-dlp was not found on PATH or next to mpv; "
+            "YouTube playback may fail. See https://github.com/yt-dlp/yt-dlp\n"
+        )
 
     playlist_name, url = select_playlist(playlists)
     speed = select_speed()
 
-    print_ok(f"Speed set to {speed:.2f}x")
+    print_ok(f"Speed set to {format_speed(speed)}")
 
     launch_mpv(
+        mpv_path,
         url=url,
         speed=speed,
         label=playlist_name,
@@ -527,4 +585,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
