@@ -32,12 +32,13 @@ import logging
 import os
 import re
 import shutil
+import ssl
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import ParseResult, parse_qsl, urlencode, urlparse, urlunparse
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -54,18 +55,33 @@ def _base_dir() -> str:
 DEFAULT_JSON_PATH: str = os.path.join(_base_dir(), "playlists.json")
 
 YOUTUBE_HOSTS: frozenset[str] = frozenset(
-    {"www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com", "music.youtube.com"}
+    {
+        "www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com",
+        "music.youtube.com", "www.youtube-nocookie.com", "youtube-nocookie.com",
+    }
 )
 
-# Tracking / noise query parameters stripped from stored URLs.
-_STRIP_PARAMS: frozenset[str] = frozenset({"si", "pp", "feature", "ab_channel"})
+# Tracking / noise query parameters stripped from stored URLs.  ``index`` and
+# ``start_radio`` only record where the link was clicked from, so keeping them
+# would make the same playlist look like several different entries.
+_STRIP_PARAMS: frozenset[str] = frozenset(
+    {"si", "pp", "feature", "ab_channel", "index", "start_radio"}
+)
 _STRIP_PREFIXES: tuple[str, ...] = ("utm_",)
 
 # Canonical query-parameter order: v, then list, then everything else A→Z.
 _PARAM_ORDER: dict[str, int] = {"v": 0, "list": 1}
 
+# YouTube video IDs are always exactly 11 characters.
+_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+
 # /shorts/<id>, /embed/<id>, /live/<id>, /v/<id>  →  /watch?v=<id>
-_VIDEO_ID_PATH = re.compile(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})")
+# The lookahead stops an over-long ID being silently truncated to 11 chars.
+_VIDEO_ID_PATH = re.compile(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})(?=/|$)")
+
+_HAS_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_UNSAFE_URL_CHARS = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 
 _REQUEST_HEADERS: dict[str, str] = {
     "User-Agent": (
@@ -134,16 +150,23 @@ def _configure_logging(verbose: bool) -> None:
 # URL helpers
 # ---------------------------------------------------------------------------
 
-def _parse(url: str):
+def _parse(url: str) -> ParseResult:
     """``urlparse`` that tolerates a pasted link with no ``https://`` prefix."""
     url = url.strip()
-    if "://" not in url:
+    # Test for a real "scheme://" prefix, not just "://" anywhere: a bare link
+    # such as "youtube.com/watch?v=…&u=https://x" contains "://" in its query.
+    if not _HAS_SCHEME.match(url):
         url = "https://" + url
     return urlparse(url)
 
 
 def is_youtube_url(url: str) -> bool:
     """Return *True* only for http(s) links on recognised YouTube hostnames."""
+    url = url.strip()
+    # urlparse silently deletes tabs/newlines, which would glue two lines of a
+    # bad paste into one bogus video ID — so reject them up front.
+    if _UNSAFE_URL_CHARS.search(url):
+        return False
     try:
         parsed = _parse(url)
         return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in YOUTUBE_HOSTS
@@ -186,7 +209,11 @@ def normalize_url(url: str) -> str:
 
     video_id = ""
     if host == "youtu.be":
-        video_id = path.strip("/").split("/")[0]
+        first = path.strip("/").split("/")[0]
+        if _VIDEO_ID.fullmatch(first):
+            video_id = first
+        elif any(k == "list" for k, _ in query):
+            path = "/playlist"          # youtu.be/?list=… has no video to rewrite
     else:
         match = _VIDEO_ID_PATH.match(path)
         if match:
@@ -218,7 +245,8 @@ def fetch_text(url: str) -> str | None:
 
     Retries up to ``_MAX_RETRIES`` times with exponential back-off on
     transient failures (timeouts, dropped connections, 429 and 5xx).  Other
-    client errors (404, 403 …) are not retried.
+    client errors (404, 403 …), certificate errors and malformed URLs are
+    not retried — repeating them can't succeed.
     """
     delay = _RETRY_BACKOFF
 
@@ -244,7 +272,13 @@ def fetch_text(url: str) -> str | None:
             exc.close()
         except urllib.error.URLError as exc:
             reason = f"network error: {exc.reason}"
-            retryable = True
+            # A bad certificate (e.g. outdated CA store, MITM proxy) will fail
+            # identically every time.
+            retryable = not isinstance(exc.reason, ssl.SSLCertVerificationError)
+        except (http.client.InvalidURL, ValueError) as exc:
+            # Bad characters in the URL (e.g. non-ASCII path): never retryable.
+            reason = f"invalid URL: {exc}"
+            retryable = False
         except (http.client.HTTPException, OSError) as exc:
             # Covers read timeouts, connection resets, truncated responses…
             reason = f"{type(exc).__name__}: {exc}"
@@ -275,6 +309,8 @@ def _assignment_patterns(var_name: str) -> tuple[re.Pattern[str], ...]:
     return (
         # var ytInitialData = {…}   /   ytInitialData = {…}
         re.compile(rf"(?<![\w$.]){name}\s*=\s*(?=\{{)"),
+        # window.ytInitialData = {…}
+        re.compile(rf"(?<![\w$.])window\s*\.\s*{name}\s*=\s*(?=\{{)"),
         # window["ytInitialData"] = {…}
         re.compile(rf"""window\s*\[\s*["']{name}["']\s*\]\s*=\s*(?=\{{)"""),
     )
@@ -348,9 +384,16 @@ def _deep_get(data: object, dotted_path: str) -> object | None:
 
 
 def clean_title(title: object) -> str | None:
-    """Collapse whitespace; return *None* for anything that isn't a usable string."""
+    """
+    Make *title* safe to store and display; return *None* if nothing usable is left.
+
+    Collapses whitespace, replaces control characters (terminal escape
+    sequences!) and lone surrogates (which can't be written as UTF-8).
+    """
     if not isinstance(title, str):
         return None
+    title = title.encode("utf-8", "replace").decode("utf-8")
+    title = _CONTROL_CHARS.sub(" ", title)
     cleaned = " ".join(title.split())
     return cleaned or None
 
@@ -415,22 +458,51 @@ class CatalogueError(Exception):
     """The catalogue exists but cannot be read safely."""
 
 
+class _DuplicateKey(ValueError):
+    """Raised while parsing when a JSON object repeats a key."""
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """
+    json ``object_pairs_hook``: a repeated key would otherwise be silently
+    dropped on load — and then permanently lost when the catalogue is saved.
+    """
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKey(key)
+        result[key] = value
+    return result
+
+
 def load_catalogue(path: str) -> dict[str, str]:
     """
-    Load the JSON catalogue from *path* (empty dict if it doesn't exist yet).
+    Load the JSON catalogue from *path* (empty dict if it doesn't exist yet,
+    or exists but is blank).
 
     A file that exists but is unreadable or malformed raises ``CatalogueError``
     and is left untouched — silently starting from an empty catalogue would
     overwrite the user's data on the next save.
     """
-    if not os.path.isfile(path):
+    if os.path.isdir(path):
+        raise CatalogueError(f"{path} is a directory, not a JSON file.")
+    if not os.path.exists(path):
         log.debug("Catalogue not found at %s — starting fresh.", path)
         return {}
     try:
         # utf-8-sig tolerates the BOM that Windows Notepad adds.
         with open(path, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            text = fh.read()
+        if not text.strip():
+            log.debug("Catalogue at %s is blank — starting fresh.", path)
+            return {}
+        data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except _DuplicateKey as exc:
+        raise CatalogueError(
+            f"{path} lists the name {exc.args[0]!r} more than once. Remove the "
+            "duplicate by hand; the file was not modified."
+        ) from None
+    except ValueError as exc:       # JSONDecodeError and UnicodeDecodeError
         raise CatalogueError(
             f"{path} is not valid JSON ({exc}). "
             "Fix or remove it and try again; the file was not modified."
@@ -455,9 +527,12 @@ def save_catalogue(path: str, data: dict[str, str]) -> None:
 
     Writes and fsyncs a sibling temporary file, then swaps it in with
     ``os.replace`` so an interrupted run can never leave a half-written file.
-    Existing file permissions are preserved.
+    Existing file permissions are preserved, and a symlinked catalogue (e.g.
+    one managed by stow/dotfiles) is updated through the link rather than
+    being replaced by a regular file.
     """
-    directory = os.path.dirname(os.path.abspath(path))
+    path = os.path.realpath(path)
+    directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
 
     tmp_fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".playlists-", suffix=".tmp")
@@ -563,11 +638,19 @@ def run(
 
     Returns 0 on success, 1 on any recoverable error.
     """
-    # 1. Validate.
-    raw_url = raw_url.strip()
+    # 1. Validate.  Quotes / angle brackets are common paste artefacts
+    #    ("<https://…>" from chat apps, quoted paths from shells).
+    raw_url = raw_url.strip().strip("\"'<>").strip()
     if not is_youtube_url(raw_url):
         log.error("Not a recognised YouTube URL: %s", raw_url)
         return 1
+
+    # A --name that is given but blank is a user error, not a cue to go online.
+    if name is not None:
+        name = clean_title(name)
+        if not name:
+            log.error("--name must contain at least one visible character.")
+            return 1
 
     # 2. Normalize.
     url = normalize_url(raw_url)
@@ -592,7 +675,7 @@ def run(
         return 0
 
     # 4. Resolve the name.
-    title = clean_title(name) if name else get_youtube_title(url)
+    title = name if name else get_youtube_title(url)
     if not title:
         log.error("Could not determine a title.  Check the URL and your "
                   "connection, or supply one with --name.")
@@ -614,7 +697,7 @@ def run(
 
     try:
         save_catalogue(json_path, catalogue)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:    # ValueError: unencodable text
         log.error("Could not write %s: %s", json_path, exc)
         return 1
 
@@ -640,7 +723,9 @@ def main(argv: list[str] | None = None) -> int:
         log.error("No URL provided.")
         return 1
 
-    return run(raw_url, args.json_path, name=args.name, dry_run=args.dry_run)
+    # expanduser: a quoted "~/playlists.json" is not expanded by the shell.
+    json_path = os.path.expanduser(args.json_path)
+    return run(raw_url, json_path, name=args.name, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
