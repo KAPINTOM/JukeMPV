@@ -15,6 +15,7 @@ Options:
     --list         List playlist names and exit.
     --playlist NAME
                    Launch a named playlist without the playlist menu.
+    --url URL      Load a YouTube or YouTube Music link directly.
     --speed SPEED  Use this playback speed without the speed menu.
     --dry-run      Show the mpv command without launching it.
     --no-video     Never open a video window (audio only).
@@ -61,12 +62,22 @@ _DEFAULT_SPEED: float = 1.00
 # "bestaudio" alone makes yt-dlp fail on sources that expose no audio-only
 # stream; the "/best" fallback lets mpv still play them.
 _YTDL_FORMAT = "bestaudio/best"
+_AUDIO_PITCH_CORRECTION = "--audio-pitch-correction=no"
 
 _RULE_WIDTH = 37
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _UNSAFE_URL_CHARS = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 _INT_RE = re.compile(r"[+-]?[0-9]+")   # ASCII only: int() also takes "1_0" and "١"
+_YOUTUBE_HOSTS = frozenset({
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+})
 
 
 # ── Output encoding & ANSI colour support ─────────────────────────────────────
@@ -321,6 +332,26 @@ def _is_valid_url(url: str) -> bool:
         return False
 
 
+def _parse_youtube_url(raw: str) -> str:
+    """argparse type for an absolute YouTube or YouTube Music URL."""
+    url = raw.strip()
+    if not _is_valid_url(url):
+        raise argparse.ArgumentTypeError(
+            "expected an absolute http(s) YouTube or YouTube Music URL"
+        )
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "expected an absolute http(s) YouTube or YouTube Music URL"
+        ) from None
+    if host not in _YOUTUBE_HOSTS:
+        raise argparse.ArgumentTypeError(
+            "URL host must be youtube.com, youtu.be, or music.youtube.com"
+        )
+    return url
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     """json object_pairs_hook: a repeated key would otherwise silently drop an entry."""
     result: dict[str, object] = {}
@@ -421,6 +452,7 @@ def build_mpv_args(url: str, speed: float, *, shuffle: bool, no_video: bool) -> 
     args = [
         f"--speed={speed:g}",
         f"--ytdl-format={_YTDL_FORMAT}",
+        _AUDIO_PITCH_CORRECTION,
     ]
     if shuffle:
         args.append("--shuffle")
@@ -484,14 +516,33 @@ def select_playlist(playlists: list[tuple[str, str]]) -> tuple[str, str]:
         name_text = styled(Ansi.WHITE, text=name)
         print(f"  {idx_label}  {name_text}")
 
+    manual_idx = len(playlists) + 1
+    manual_label = styled(Ansi.BOLD, Ansi.YELLOW, text=f"[{manual_idx}]")
+    print(f"  {manual_label}  Enter a YouTube / YouTube Music URL")
+
     exit_label = styled(Ansi.BOLD, Ansi.RED, text="[0]")
     print(f"  {exit_label}  Exit\n")
 
-    choice = prompt_int("  Select a playlist: ", lo=0, hi=len(playlists))
+    choice = prompt_int("  Select a playlist: ", lo=0, hi=manual_idx)
     if choice == 0:
         goodbye()
+    if choice == manual_idx:
+        return "YouTube link", prompt_youtube_url()
 
     return playlists[choice - 1]
+
+
+def prompt_youtube_url() -> str:
+    """Prompt until a valid YouTube or YouTube Music URL is entered."""
+    while True:
+        raw = _read_line("  Enter YouTube / YouTube Music URL: ")
+        if not raw:
+            print_hint("Enter a YouTube or YouTube Music URL.")
+            continue
+        try:
+            return _parse_youtube_url(raw)
+        except argparse.ArgumentTypeError as exc:
+            print_hint(str(exc))
 
 
 def find_playlist(
@@ -572,6 +623,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="NAME",
         help="launch a named playlist without the playlist menu",
     )
+    mode.add_argument(
+        "--url",
+        type=_parse_youtube_url,
+        metavar="URL",
+        help="load a YouTube or YouTube Music link directly",
+    )
     parser.add_argument(
         "--speed",
         type=_parse_cli_speed,
@@ -607,32 +664,35 @@ def main(argv: list[str] | None = None) -> NoReturn:
     _init_terminal()
     args = parse_args(argv)
 
-    try:
-        playlists = load_playlists(resolve_config_path(args.config))
-    except ConfigError as exc:
-        die(str(exc))
-
-    if args.list:
-        for playlist_name, _url in playlists:
-            print(playlist_name)
-        sys.exit(0)
-
-    if args.playlist is not None:
-        playlist_name, url = find_playlist(playlists, args.playlist)
+    if args.url is not None:
+        playlist_name, url = "YouTube link", args.url
     else:
-        # Fail fast: don't make the user click through menus before telling
-        # them mpv is missing.
-        mpv_path = find_mpv()
-        clear_screen()
-        print_header()
+        try:
+            playlists = load_playlists(resolve_config_path(args.config))
+        except ConfigError as exc:
+            die(str(exc))
 
-        if not _find_ytdl(mpv_path):
-            print_warning(
-                "yt-dlp was not found on PATH or next to mpv; "
-                "YouTube playback may fail. See https://github.com/yt-dlp/yt-dlp\n"
-            )
+        if args.list:
+            for playlist_name, _url in playlists:
+                print(playlist_name)
+            sys.exit(0)
 
-        playlist_name, url = select_playlist(playlists)
+        if args.playlist is not None:
+            playlist_name, url = find_playlist(playlists, args.playlist)
+        else:
+            # Fail fast: don't make the user click through menus before telling
+            # them mpv is missing.
+            mpv_path = find_mpv()
+            clear_screen()
+            print_header()
+
+            if not _find_ytdl(mpv_path):
+                print_warning(
+                    "yt-dlp was not found on PATH or next to mpv; "
+                    "YouTube playback may fail. See https://github.com/yt-dlp/yt-dlp\n"
+                )
+
+            playlist_name, url = select_playlist(playlists)
 
     speed = args.speed if args.speed is not None else select_speed()
 
@@ -649,8 +709,8 @@ def main(argv: list[str] | None = None) -> NoReturn:
         print(shlex.join(["mpv", *mpv_args]))
         sys.exit(0)
 
-    # Direct playlist mode still validates mpv before the handoff.
-    if args.playlist is not None:
+    # Direct modes still validate mpv before the handoff.
+    if args.playlist is not None or args.url is not None:
         mpv_path = find_mpv()
 
     launch_mpv(

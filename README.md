@@ -257,16 +257,21 @@ python jukempv.py --list
 # Launch a named playlist directly (exact name match)
 python jukempv.py --playlist "Lo-Fi Chill" --speed 1.25
 
+# Load a YouTube or YouTube Music link directly
+python jukempv.py --url "https://music.youtube.com/watch?v=..." --speed 1.25
+
 # Preview the exact mpv command without launching it
 python jukempv.py --playlist "Lo-Fi Chill" --speed 1.25 --dry-run
 ```
 
 When bundled as a standalone binary with PyInstaller, the script resolves the config path relative to the executable rather than the source file, so `playlists.json` should sit next to the binary.
 
-The launcher also accepts `--list`, `--playlist NAME`, `--speed SPEED`,
-`--dry-run`, `--no-video`, and `--no-shuffle`. `--speed` accepts finite values
-from 0.01 through 100.0; `--dry-run` is useful for checking the generated
-command without requiring mpv to be installed.
+The launcher also accepts `--list`, `--playlist NAME`, `--url URL`,
+`--speed SPEED`, `--dry-run`, `--no-video`, and `--no-shuffle`. `--url`
+accepts YouTube and YouTube Music links and does not require a playlist
+catalogue. `--speed` accepts finite values from 0.01 through 100.0;
+`--dry-run` is useful for checking the generated command without requiring
+mpv to be installed.
 
 ### Interactive Menu
 
@@ -282,12 +287,17 @@ On launch the terminal is cleared and the menu is drawn with ANSI color:
   [1]  Lo-Fi Chill
   [2]  Deep Focus
   [3]  Morning Mix
+  [4]  Enter a YouTube / YouTube Music URL
   [0]  Exit
 
   Select a playlist:
 ```
 
-Type the number and press Enter. Entering `0` or pressing `Ctrl+C` exits cleanly. Invalid input (non-numbers, out-of-range numbers) shows an inline error and re-prompts without clearing the screen.
+Type the number and press Enter. The final numbered option prompts for a
+YouTube or YouTube Music URL and then continues to the playback-speed menu.
+Entering `0` or pressing `Ctrl+C` exits cleanly. Invalid input (non-numbers,
+out-of-range numbers, or invalid URLs) shows an inline error and re-prompts
+without clearing the screen.
 
 ANSI color is enabled automatically on Windows via the Win32 `SetConsoleMode` API so the menu renders correctly in modern terminals (Windows Terminal, PowerShell 7+). On older terminals that do not support ANSI, the escape codes are visible as raw characters — this is a cosmetic issue only and does not affect functionality.
 
@@ -318,7 +328,8 @@ mpv is invoked with the following fixed arguments:
 | Flag | Effect |
 |---|---|
 | `--speed=<n>` | Playback speed selected by the user |
-| `--ytdl-format=bestaudio` | Stream the best available audio quality only |
+| `--ytdl-format=bestaudio/best` | Stream the best available audio quality, with a fallback |
+| `--audio-pitch-correction=no` | Disable pitch correction when changing playback speed |
 | `--shuffle` | Randomize playback order within the playlist |
 
 **On Linux and macOS**, the script calls `os.execvp("mpv", ...)`. This is a true process replacement: the operating system overwrites the Python process image with the mpv binary. After this call there is no Python process in memory — only mpv. The terminal session, signal handling, and resource limits are all inherited cleanly.
