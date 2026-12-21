@@ -250,9 +250,23 @@ python jukempv.py
 
 # Use a custom catalogue path
 python jukempv.py /path/to/my-playlists.json
+
+# List names without launching mpv
+python jukempv.py --list
+
+# Launch a named playlist directly (exact name match)
+python jukempv.py --playlist "Lo-Fi Chill" --speed 1.25
+
+# Preview the exact mpv command without launching it
+python jukempv.py --playlist "Lo-Fi Chill" --speed 1.25 --dry-run
 ```
 
 When bundled as a standalone binary with PyInstaller, the script resolves the config path relative to the executable rather than the source file, so `playlists.json` should sit next to the binary.
+
+The launcher also accepts `--list`, `--playlist NAME`, `--speed SPEED`,
+`--dry-run`, `--no-video`, and `--no-shuffle`. `--speed` accepts finite values
+from 0.01 through 100.0; `--dry-run` is useful for checking the generated
+command without requiring mpv to be installed.
 
 ### Interactive Menu
 

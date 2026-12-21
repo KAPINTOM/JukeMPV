@@ -12,6 +12,11 @@ Usage:
     python jukempv.py [options] [path/to/playlists.json]
 
 Options:
+    --list         List playlist names and exit.
+    --playlist NAME
+                   Launch a named playlist without the playlist menu.
+    --speed SPEED  Use this playback speed without the speed menu.
+    --dry-run      Show the mpv command without launching it.
     --no-video     Never open a video window (audio only).
     --no-shuffle   Play playlists in their original order.
 
@@ -32,6 +37,7 @@ import math
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -488,6 +494,18 @@ def select_playlist(playlists: list[tuple[str, str]]) -> tuple[str, str]:
     return playlists[choice - 1]
 
 
+def find_playlist(
+    playlists: list[tuple[str, str]], name: str
+) -> tuple[str, str]:
+    """Return the exact-named playlist, or exit with an available-name hint."""
+    for playlist_name, url in playlists:
+        if playlist_name == name:
+            return playlist_name, url
+
+    available = "\n".join(f"  - {playlist_name}" for playlist_name, _url in playlists)
+    die(f"Playlist not found: {name!r}\nAvailable playlists:\n{available}")
+
+
 def select_speed() -> float:
     """Display the speed menu and return the chosen playback speed."""
     custom_idx = len(_PRESET_SPEEDS) + 1
@@ -543,9 +561,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=f"path to the playlist config (default: {CONFIG_FILENAME} next to this script)",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--list",
+        action="store_true",
+        help="list playlist names and exit",
+    )
+    mode.add_argument(
+        "--playlist",
+        metavar="NAME",
+        help="launch a named playlist without the playlist menu",
+    )
+    parser.add_argument(
+        "--speed",
+        type=_parse_cli_speed,
+        metavar="SPEED",
+        help=f"playback speed ({MIN_SPEED:g}–{MAX_SPEED:g})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show the mpv command without launching it",
+    )
     parser.add_argument("--no-video", action="store_true", help="never open a video window")
     parser.add_argument("--no-shuffle", action="store_true", help="play in original order")
     return parser.parse_args(argv)
+
+
+def _parse_cli_speed(raw: str) -> float:
+    """argparse type for a finite mpv playback speed."""
+    try:
+        speed = float(raw.replace(",", "."))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid speed {raw!r}; use a decimal like 1.3"
+        ) from None
+    if not math.isfinite(speed) or not (MIN_SPEED <= speed <= MAX_SPEED):
+        raise argparse.ArgumentTypeError(
+            f"speed must be between {MIN_SPEED:g} and {MAX_SPEED:g}"
+        )
+    return speed
 
 
 def main(argv: list[str] | None = None) -> NoReturn:
@@ -557,22 +612,46 @@ def main(argv: list[str] | None = None) -> NoReturn:
     except ConfigError as exc:
         die(str(exc))
 
-    # Fail fast: don't make the user click through menus before telling them mpv is missing.
-    mpv_path = find_mpv()
+    if args.list:
+        for playlist_name, _url in playlists:
+            print(playlist_name)
+        sys.exit(0)
 
-    clear_screen()
-    print_header()
+    if args.playlist is not None:
+        playlist_name, url = find_playlist(playlists, args.playlist)
+    else:
+        # Fail fast: don't make the user click through menus before telling
+        # them mpv is missing.
+        mpv_path = find_mpv()
+        clear_screen()
+        print_header()
 
-    if not _find_ytdl(mpv_path):
-        print_warning(
-            "yt-dlp was not found on PATH or next to mpv; "
-            "YouTube playback may fail. See https://github.com/yt-dlp/yt-dlp\n"
-        )
+        if not _find_ytdl(mpv_path):
+            print_warning(
+                "yt-dlp was not found on PATH or next to mpv; "
+                "YouTube playback may fail. See https://github.com/yt-dlp/yt-dlp\n"
+            )
 
-    playlist_name, url = select_playlist(playlists)
-    speed = select_speed()
+        playlist_name, url = select_playlist(playlists)
+
+    speed = args.speed if args.speed is not None else select_speed()
 
     print_ok(f"Speed set to {format_speed(speed)}")
+
+    mpv_args = build_mpv_args(
+        url,
+        speed,
+        shuffle=not args.no_shuffle,
+        no_video=args.no_video,
+    )
+    if args.dry_run:
+        print(styled(Ansi.DIM, text="\nDry run — command not executed:\n"))
+        print(shlex.join(["mpv", *mpv_args]))
+        sys.exit(0)
+
+    # Direct playlist mode still validates mpv before the handoff.
+    if args.playlist is not None:
+        mpv_path = find_mpv()
 
     launch_mpv(
         mpv_path,
